@@ -1,8 +1,9 @@
 import os
+import gzip
 import json
-import time
 import random
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 import pandas as pd
 import psycopg2
@@ -26,6 +27,17 @@ DB_CONFIG = {
     "password": "bi_pass",
 }
 
+# Surface vehicle types and per-run sample limits (None = collect ALL active)
+SURFACE_LIMITS = {
+    "BUS": 150,
+    "TRAM": 100,
+    "TROLLEYBUS": None,
+    "SUBURBAN_RAILWAY": None,
+    "RAIL": None,
+    "FERRY": None,
+    "COACH": 40,
+}
+
 def load_api_key():
     if not os.path.exists(ENV_PATH):
         raise FileNotFoundError(f".env file not found at {ENV_PATH}")
@@ -36,13 +48,72 @@ def load_api_key():
                 return line.split("=", 1)[1].strip().strip('"').strip("'")
     raise ValueError("BKK_API_KEY not found in .env file")
 
-def fetch_bkk_data(api_key, timestamp_str, max_trips_per_type=25):
-    print("Fetching live BKK vehicles (vehicles-for-location)...")
+def save_gzip_json(path, data):
+    with gzip.open(path, "wt", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+
+def fetch_single_trip(v, api_key, session):
+    trip_id = v.get("tripId")
+    route_id = v.get("routeId")
+    v_type = v.get("vehicleRouteType")
+    loc = v.get("location", {})
+    lat = loc.get("lat")
+    lon = loc.get("lon")
+    current_seq = v.get("stopSequence")
+
+    url_trip = "https://go.bkk.hu/api/query/v1/ws/otp/api/where/trip-details.json"
+    try:
+        t_resp = session.get(
+            url_trip,
+            params={"tripId": trip_id, "includeReferences": "false", "key": api_key},
+            timeout=12,
+        )
+        if t_resp.status_code != 200:
+            return None, None
+        t_data = t_resp.json().get("data", {}).get("entry", {})
+        if not t_data:
+            return None, None
+
+        stop_times = t_data.get("stopTimes", [])
+        if not stop_times:
+            return None, None
+
+        target_st = None
+        if current_seq is not None:
+            for st in stop_times:
+                if st.get("stopSequence") == current_seq:
+                    target_st = st
+                    break
+        if target_st is None:
+            for st in stop_times:
+                if st.get("predictedArrivalTime") or st.get("predictedDepartureTime"):
+                    target_st = st
+                    break
+        if target_st is None:
+            return None, None
+
+        stop_id = target_st.get("stopId") or v.get("stopId")
+        sched = target_st.get("arrivalTime") or target_st.get("departureTime")
+        pred = target_st.get("predictedArrivalTime") or target_st.get("predictedDepartureTime")
+        status = str(t_data.get("status", "")).upper()
+        is_cancelled = (status == "CANCELED")
+        delay_sec = int(pred - sched) if (sched is not None and pred is not None) else None
+
+        row = (
+            trip_id, route_id, stop_id, v_type,
+            lat, lon, sched, pred, delay_sec, is_cancelled,
+        )
+        return row, {"tripId": trip_id, "entry": t_data}
+    except Exception:
+        return None, None
+
+def fetch_bkk_data(api_key, timestamp_str):
+    print("Fetching live BKK vehicles (22 km radius covering Budapest + outer HÉV)...")
     url_vehicles = "https://go.bkk.hu/api/query/v1/ws/otp/api/where/vehicles-for-location.json"
     params = {
         "lat": 47.4979,
         "lon": 19.0402,
-        "radius": 15000,
+        "radius": 22000,
         "includeReferences": "routes,trips",
         "key": api_key,
     }
@@ -50,16 +121,13 @@ def fetch_bkk_data(api_key, timestamp_str, max_trips_per_type=25):
     resp.raise_for_status()
     v_json = resp.json()
 
-    # Archive raw JSON to landing zone
-    raw_v_path = os.path.join(RAW_FUTAR_DIR, f"vehicles_{timestamp_str}.json")
-    with open(raw_v_path, "w", encoding="utf-8") as f:
-        json.dump(v_json, f, ensure_ascii=False)
+    save_gzip_json(os.path.join(RAW_FUTAR_DIR, f"vehicles_{timestamp_str}.json.gz"), v_json)
 
     vehicles = v_json.get("data", {}).get("list", [])
     print(f"  Found {len(vehicles)} total active vehicles.")
 
-    # Group surface vehicles (BUS, TRAM, TROLLEYBUS) that have a tripId
-    by_type = {"BUS": [], "TRAM": [], "TROLLEYBUS": []}
+    # Group all surface vehicles
+    by_type = {k: [] for k in SURFACE_LIMITS}
     for v in vehicles:
         v_type = v.get("vehicleRouteType")
         if v_type in by_type and v.get("tripId"):
@@ -67,89 +135,27 @@ def fetch_bkk_data(api_key, timestamp_str, max_trips_per_type=25):
 
     sampled_vehicles = []
     for v_type, v_list in by_type.items():
-        sample_size = min(len(v_list), max_trips_per_type)
-        sampled_vehicles.extend(random.sample(v_list, sample_size))
-        print(f"  Sampling {sample_size} / {len(v_list)} active {v_type} vehicles...")
+        if not v_list:
+            continue
+        limit = SURFACE_LIMITS[v_type]
+        chosen = v_list if (limit is None or len(v_list) <= limit) else random.sample(v_list, limit)
+        sampled_vehicles.extend(chosen)
+        print(f"  Collecting {len(chosen)} / {len(v_list)} active {v_type} vehicles...")
 
-    # Query trip-details to get scheduled vs predicted arrival times (delays)
-    url_trip = "https://go.bkk.hu/api/query/v1/ws/otp/api/where/trip-details.json"
     rows_to_insert = []
     trip_details_archive = []
 
-    for v in sampled_vehicles:
-        trip_id = v.get("tripId")
-        route_id = v.get("routeId")
-        v_type = v.get("vehicleRouteType")
-        loc = v.get("location", {})
-        lat = loc.get("lat")
-        lon = loc.get("lon")
-        current_seq = v.get("stopSequence")
+    # Parallel fetch with 5 workers (fast, gentle on BKK API)
+    with requests.Session() as session:
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            futures = [executor.submit(fetch_single_trip, v, api_key, session) for v in sampled_vehicles]
+            for fut in as_completed(futures):
+                row, raw_entry = fut.result()
+                if row:
+                    rows_to_insert.append(row)
+                    trip_details_archive.append(raw_entry)
 
-        try:
-            t_resp = requests.get(
-                url_trip,
-                params={"tripId": trip_id, "includeReferences": "false", "key": api_key},
-                timeout=15,
-            )
-            if t_resp.status_code != 200:
-                continue
-            t_data = t_resp.json().get("data", {}).get("entry", {})
-            if not t_data:
-                continue
-
-            trip_details_archive.append({"tripId": trip_id, "entry": t_data})
-            stop_times = t_data.get("stopTimes", [])
-            if not stop_times:
-                continue
-
-            # Find matching stopSequence, or fall back to first stop with prediction
-            target_st = None
-            if current_seq is not None:
-                for st in stop_times:
-                    if st.get("stopSequence") == current_seq:
-                        target_st = st
-                        break
-            if target_st is None:
-                for st in stop_times:
-                    if st.get("predictedArrivalTime") or st.get("predictedDepartureTime"):
-                        target_st = st
-                        break
-
-            if target_st is None:
-                continue
-
-            stop_id = target_st.get("stopId") or v.get("stopId")
-            sched = target_st.get("arrivalTime") or target_st.get("departureTime")
-            pred = target_st.get("predictedArrivalTime") or target_st.get("predictedDepartureTime")
-            status = str(t_data.get("status", "")).upper()
-            is_cancelled = (status == "CANCELED")
-
-            if sched is not None and pred is not None:
-                delay_sec = int(pred - sched)
-            else:
-                delay_sec = None
-
-            rows_to_insert.append((
-                trip_id,
-                route_id,
-                stop_id,
-                v_type,
-                lat,
-                lon,
-                sched,
-                pred,
-                delay_sec,
-                is_cancelled,
-            ))
-            time.sleep(0.05)  # Gentle rate limiting
-        except Exception as e:
-            print(f"  Warning: failed trip {trip_id}: {e}")
-
-    # Save raw trip-details batch
-    raw_t_path = os.path.join(RAW_FUTAR_DIR, f"trip_details_{timestamp_str}.json")
-    with open(raw_t_path, "w", encoding="utf-8") as f:
-        json.dump(trip_details_archive, f, ensure_ascii=False)
-
+    save_gzip_json(os.path.join(RAW_FUTAR_DIR, f"trip_details_{timestamp_str}.json.gz"), trip_details_archive)
     return rows_to_insert
 
 def fetch_weather_data(timestamp_str):
@@ -170,10 +176,7 @@ def fetch_weather_data(timestamp_str):
     resp.raise_for_status()
     w_json = resp.json()
 
-    # Archive raw JSON
-    raw_w_path = os.path.join(RAW_WEATHER_DIR, f"weather_{timestamp_str}.json")
-    with open(raw_w_path, "w", encoding="utf-8") as f:
-        json.dump(w_json, f, ensure_ascii=False)
+    save_gzip_json(os.path.join(RAW_WEATHER_DIR, f"weather_{timestamp_str}.json.gz"), w_json)
 
     if not isinstance(w_json, list):
         w_json = [w_json]
@@ -185,11 +188,7 @@ def fetch_weather_data(timestamp_str):
         district_name = df_dist.iloc[idx]["kerulet"]
         hourly = district_resp.get("hourly", {})
         times = hourly.get("time", [])
-
-        if current_hour_str in times:
-            h_idx = times.index(current_hour_str)
-        else:
-            h_idx = min(datetime.now().hour, len(times) - 1)
+        h_idx = times.index(current_hour_str) if current_hour_str in times else min(datetime.now().hour, len(times) - 1)
 
         weather_rows.append((
             times[h_idx].replace("T", " "),

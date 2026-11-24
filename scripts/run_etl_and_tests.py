@@ -175,8 +175,8 @@ def main():
 
             # Filter out invalid Budapest GPS & extreme technical delays (>120 min = 7200 sec)
             df_futar = df_futar[
-                df_futar["lat"].between(47.34, 47.62) &
-                df_futar["lon"].between(18.92, 19.34) &
+                df_futar["lat"].between(47.25, 47.70) &
+                df_futar["lon"].between(18.85, 19.40) &
                 df_futar["scheduled_arrival"].notna() &
                 (df_futar["delay_sec"].isna() | df_futar["delay_sec"].between(-1800, 7200))
             ].copy()

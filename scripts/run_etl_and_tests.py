@@ -33,6 +33,10 @@ def map_vehicle_type(v):
         "BUS": "Autóbusz",
         "TRAM": "Villamos",
         "TROLLEYBUS": "Trolibusz",
+        "SUBURBAN_RAILWAY": "HÉV",
+        "RAIL": "HÉV / Vasút",
+        "FERRY": "Hajó",
+        "COACH": "Elővárosi busz",
     }
     return mapping.get(str(v).upper(), "Egyéb")
 

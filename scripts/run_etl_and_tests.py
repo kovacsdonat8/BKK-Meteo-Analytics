@@ -174,11 +174,13 @@ def main():
             initial_count = len(df_futar)
 
             # Filter out invalid Budapest GPS & extreme technical delays (>120 min = 7200 sec)
+            ALLOWED_TYPES = {"BUS", "TRAM", "TROLLEYBUS", "SUBURBAN_RAILWAY", "FERRY"}
             df_futar = df_futar[
+                df_futar["vehicle_type"].isin(ALLOWED_TYPES) &
                 df_futar["lat"].between(47.25, 47.70) &
                 df_futar["lon"].between(18.85, 19.40) &
                 df_futar["scheduled_arrival"].notna() &
-                (df_futar["delay_sec"].isna() | df_futar["delay_sec"].between(-1800, 7200))
+                (df_futar["delay_sec"].isna() | df_futar["delay_sec"].between(-600, 3600))
             ].copy()
             filtered_out = initial_count - len(df_futar)
             print(f"   Deduplicated rows: {initial_count} | Filtered invalid GPS/outliers: {filtered_out} | Clean rows: {len(df_futar)}")

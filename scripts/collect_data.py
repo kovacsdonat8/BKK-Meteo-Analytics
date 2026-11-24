@@ -33,9 +33,7 @@ SURFACE_LIMITS = {
     "TRAM": 100,
     "TROLLEYBUS": None,
     "SUBURBAN_RAILWAY": None,
-    "RAIL": None,
     "FERRY": None,
-    "COACH": 40,
 }
 
 def load_api_key():
@@ -92,9 +90,20 @@ def fetch_single_trip(v, api_key, session):
         if target_st is None:
             return None, None
 
+        if target_st.get("uncertain"):
+            return None, None
+
+        if target_st.get("arrivalTime") is not None and target_st.get("predictedArrivalTime") is not None:
+            sched = target_st["arrivalTime"]
+            pred = target_st["predictedArrivalTime"]
+        elif target_st.get("departureTime") is not None and target_st.get("predictedDepartureTime") is not None:
+            sched = target_st["departureTime"]
+            pred = target_st["predictedDepartureTime"]
+        else:
+            sched = target_st.get("arrivalTime") or target_st.get("departureTime")
+            pred = None
+
         stop_id = target_st.get("stopId") or v.get("stopId")
-        sched = target_st.get("arrivalTime") or target_st.get("departureTime")
-        pred = target_st.get("predictedArrivalTime") or target_st.get("predictedDepartureTime")
         status = str(t_data.get("status", "")).upper()
         is_cancelled = (status == "CANCELED")
         delay_sec = int(pred - sched) if (sched is not None and pred is not None) else None

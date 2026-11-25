@@ -58,12 +58,20 @@ def get_temp_band(t):
         return "Mérsékelt (10–20 °C)"
     return "Meleg (>=20 °C)"
 
-def get_precip_band(p):
-    if p is None or p <= 0:
-        return "Száraz"
-    elif p <= 3.0:
-        return "Gyenge eső (<3 mm/h)"
-    return "Intenzív eső (>3 mm/h)"
+def get_precip_band(p, temp_c=None, snow_cm=0.0, rain_mm=0.0, weather_code=0):
+    if weather_code in {66, 67, 56, 57}:
+        return "Ónos eső"
+    if weather_code in {71, 73, 75, 77, 85, 86} or (snow_cm is not None and snow_cm > 0):
+        if rain_mm is not None and rain_mm > 0.5:
+            return "Havas eső"
+        return "Intenzív havazás" if (snow_cm is not None and snow_cm >= 1.0) else "Havazás"
+    if (rain_mm is not None and rain_mm > 0) or (p is not None and p > 0 and temp_c is not None and temp_c > 2.0):
+        return "Gyenge eső (<3 mm/h)" if p <= 3.0 else "Intenzív eső (>3 mm/h)"
+    if p is not None and p > 0:
+        if temp_c is not None and temp_c <= 1.0:
+            return "Havazás"
+        return "Havas eső"
+    return "Száraz"
 
 def get_wind_band(w):
     if w is None or w < 15:
@@ -192,13 +200,15 @@ def main():
             # Deduplicate hourly weather per district
             cur.execute("""
                 SELECT DISTINCT ON (weather_hour, district)
-                    weather_hour, district, temperature_c, precipitation_mm, wind_speed_kmh, visibility_m
+                    weather_hour, district, temperature_c, precipitation_mm,
+                    COALESCE(rain_mm, 0), COALESCE(snowfall_cm, 0), COALESCE(weather_code, 0),
+                    wind_speed_kmh, visibility_m
                 FROM staging.raw_weather
                 ORDER BY weather_hour, district, collected_at DESC;
             """)
             weather_map = {}
-            for wh, dist, temp, prec, wind, vis in cur.fetchall():
-                weather_map[(wh.strftime("%Y-%m-%d %H:00"), dist)] = (temp, prec, wind, vis)
+            for wh, dist, temp, prec, rain, snow, wcode, wind, vis in cur.fetchall():
+                weather_map[(wh.strftime("%Y-%m-%d %H:00"), dist)] = (temp, prec, rain, snow, wcode, wind, vis)
 
             # Build quick GTFS lookup dicts
             routes_lookup = {
@@ -305,8 +315,8 @@ def main():
                     fallback = [v for k, v in weather_map.items() if k[1] == kerulet]
                     w_vals = fallback[-1] if fallback else (5.0, 0.0, 10.0, 10000.0)
 
-                temp_c, prec_mm, wind_kmh, _ = w_vals
-                w_key = (get_temp_band(temp_c), get_precip_band(prec_mm), get_wind_band(wind_kmh))
+                temp_c, prec_mm, rain_mm, snow_cm, wcode, wind_kmh, _ = w_vals
+                w_key = (get_temp_band(temp_c), get_precip_band(prec_mm, temp_c, snow_cm, rain_mm, wcode), get_wind_band(wind_kmh))
                 if w_key not in dim_idojaras_cache:
                     cur.execute(
                         """

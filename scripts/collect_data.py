@@ -177,7 +177,7 @@ def fetch_weather_data(timestamp_str):
     params = {
         "latitude": lats,
         "longitude": lons,
-        "hourly": "temperature_2m,precipitation,wind_speed_10m,visibility",
+        "hourly": "temperature_2m,precipitation,rain,snowfall,weather_code,wind_speed_10m,visibility",
         "timezone": "Europe/Budapest",
         "forecast_days": 1,
     }
@@ -204,6 +204,9 @@ def fetch_weather_data(timestamp_str):
             district_name,
             hourly["temperature_2m"][h_idx],
             hourly["precipitation"][h_idx],
+            hourly.get("rain", [0] * len(times))[h_idx],
+            hourly.get("snowfall", [0] * len(times))[h_idx],
+            hourly.get("weather_code", [0] * len(times))[h_idx],
             hourly["wind_speed_10m"][h_idx],
             hourly["visibility"][h_idx],
         ))
@@ -238,7 +241,8 @@ def main():
                     """
                     INSERT INTO staging.raw_weather (
                         weather_hour, district, temperature_c,
-                        precipitation_mm, wind_speed_kmh, visibility_m
+                        precipitation_mm, rain_mm, snowfall_cm, weather_code,
+                        wind_speed_kmh, visibility_m
                     ) VALUES %s
                     """,
                     weather_rows,

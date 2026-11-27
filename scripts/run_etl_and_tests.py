@@ -89,16 +89,16 @@ def get_delay_category(sec):
         return "Mérsékelt (120–300 mp)"
     return "Kritikus (>300 mp)"
 
-def nearest_district(lat, lon, districts_df):
+def nearest_district(lat, lon, districts_list):
     best_dist = float("inf")
-    best_row = None
+    best_kerulet, best_suly = "V", 1.0
     cos_lat = math.cos(math.radians(47.5))
-    for _, row in districts_df.iterrows():
-        d = ((lat - row["center_lat"]) ** 2) + (((lon - row["center_lon"]) * cos_lat) ** 2)
+    for kerulet, c_lat, c_lon, suly in districts_list:
+        d = ((lat - c_lat) ** 2) + (((lon - c_lon) * cos_lat) ** 2)
         if d < best_dist:
             best_dist = d
-            best_row = row
-    return best_row["kerulet"], float(best_row["forgalmi_suly"])
+            best_kerulet, best_suly = kerulet, suly
+    return best_kerulet, best_suly
 
 def main():
     conn = psycopg2.connect(**DB_CONFIG)
@@ -237,17 +237,24 @@ def main():
             dim_megallo_cache = {}
             dim_idojaras_cache = {}
             fact_rows = []
+            districts_list = [
+                (r.kerulet, float(r.center_lat), float(r.center_lon), float(r.forgalmi_suly))
+                for r in df_dist.itertuples(index=False)
+            ]
+            latest_weather_by_district = {}
+            for (_, dist), vals in weather_map.items():
+                latest_weather_by_district[dist] = vals
 
-            for _, row in df_futar.iterrows():
+            for row in df_futar.itertuples(index=False):
                 # Convert UNIX timestamp to Europe/Budapest local time
-                sched_ts = int(row["scheduled_arrival"])
+                sched_ts = int(row.scheduled_arrival)
                 if sched_ts > 1e11:
                     sched_ts //= 1000
                 sched_dt = datetime.fromtimestamp(sched_ts, tz=timezone.utc).astimezone(BP_TZ)
 
                 pred_dt = None
-                if pd.notna(row["predicted_arrival"]):
-                    pred_ts = int(row["predicted_arrival"])
+                if pd.notna(row.predicted_arrival):
+                    pred_ts = int(row.predicted_arrival)
                     if pred_ts > 1e11:
                         pred_ts //= 1000
                     pred_dt = datetime.fromtimestamp(pred_ts, tz=timezone.utc).astimezone(BP_TZ)
@@ -274,7 +281,7 @@ def main():
                 datum_id = dim_idopont_cache[dp_key]
 
                 # --- Dim Jarat ---
-                r_id = row["clean_route_id"] or "UNKNOWN"
+                r_id = row.clean_route_id or "UNKNOWN"
                 if r_id not in dim_jarat_cache:
                     r_meta = routes_lookup.get(r_id, {})
                     viszonylat = r_meta.get("short_name") or r_id
@@ -284,19 +291,19 @@ def main():
                         INSERT INTO dwh.dim_jarat (bkk_route_id, viszonylat_jelzes, jarmutipus, uzemelteto)
                         VALUES (%s, %s, %s, %s) RETURNING jarat_id;
                         """,
-                        (r_id, viszonylat, map_vehicle_type(row["vehicle_type"]), uzemelteto),
+                        (r_id, viszonylat, map_vehicle_type(row.vehicle_type), uzemelteto),
                     )
                     dim_jarat_cache[r_id] = cur.fetchone()[0]
                 jarat_id = dim_jarat_cache[r_id]
 
                 # --- Dim Megallo ---
-                s_id = row["clean_stop_id"] or "UNKNOWN"
+                s_id = row.clean_stop_id or "UNKNOWN"
                 if s_id not in dim_megallo_cache:
                     s_meta = stops_lookup.get(s_id, {})
-                    s_lat = s_meta.get("lat") or float(row["lat"])
-                    s_lon = s_meta.get("lon") or float(row["lon"])
+                    s_lat = s_meta.get("lat") or float(row.lat)
+                    s_lon = s_meta.get("lon") or float(row.lon)
                     s_name = s_meta.get("name") or f"Megálló {s_id}"
-                    kerulet, suly = nearest_district(s_lat, s_lon, df_dist)
+                    kerulet, suly = nearest_district(s_lat, s_lon, districts_list)
                     cur.execute(
                         """
                         INSERT INTO dwh.dim_megallo (bkk_stop_id, megallo_nev, lat, lon, kerulet, forgalmi_suly, vegallomas_e)
@@ -309,14 +316,16 @@ def main():
 
                 # --- Dim Idojaras (Join by hour + district) ---
                 hour_key = sched_dt.strftime("%Y-%m-%d %H:00")
-                w_vals = weather_map.get((hour_key, kerulet))
-                if w_vals is None:
-                    # Fallback to latest available weather for that district
-                    fallback = [v for k, v in weather_map.items() if k[1] == kerulet]
-                    w_vals = fallback[-1] if fallback else (5.0, 0.0, 10.0, 10000.0)
+                w_vals = weather_map.get((hour_key, kerulet)) or latest_weather_by_district.get(
+                    kerulet, (5.0, 0.0, 0.0, 0.0, 0, 10.0, 10000.0)
+                )
 
                 temp_c, prec_mm, rain_mm, snow_cm, wcode, wind_kmh, _ = w_vals
-                w_key = (get_temp_band(temp_c), get_precip_band(prec_mm, temp_c, snow_cm, rain_mm, wcode), get_wind_band(wind_kmh))
+                w_key = (
+                    get_temp_band(temp_c),
+                    get_precip_band(prec_mm, temp_c, snow_cm, rain_mm, wcode),
+                    get_wind_band(wind_kmh),
+                )
                 if w_key not in dim_idojaras_cache:
                     cur.execute(
                         """
@@ -328,7 +337,7 @@ def main():
                     dim_idojaras_cache[w_key] = cur.fetchone()[0]
                 idojaras_id = dim_idojaras_cache[w_key]
 
-                delay_val = int(row["delay_sec"]) if pd.notna(row["delay_sec"]) else None
+                delay_val = int(row.delay_sec) if pd.notna(row.delay_sec) else None
                 fact_rows.append((
                     datum_id,
                     jarat_id,
@@ -337,7 +346,7 @@ def main():
                     sched_dt.replace(tzinfo=None),
                     pred_dt.replace(tzinfo=None) if pred_dt else None,
                     delay_val,
-                    bool(row["is_cancelled"]),
+                    bool(row.is_cancelled),
                     get_delay_category(delay_val),
                 ))
 

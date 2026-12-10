@@ -1,3 +1,5 @@
 .venv/
 .env
 raw_data/
+logs/
+__pycache__/

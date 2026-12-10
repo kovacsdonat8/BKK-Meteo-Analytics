@@ -72,18 +72,23 @@ CREATE TABLE IF NOT EXISTS dwh.dim_idopont (
     csucsido_kategoria VARCHAR(30) NOT NULL
 );
 
+-- SCD Type 2: tracks historical changes in route attributes (viszonylat_jelzes, jarmutipus, uzemelteto, buszsav_e)
 CREATE TABLE IF NOT EXISTS dwh.dim_jarat (
     jarat_id SERIAL PRIMARY KEY,
-    bkk_route_id VARCHAR(50) UNIQUE,
+    bkk_route_id VARCHAR(50) NOT NULL,
     viszonylat_jelzes VARCHAR(50) NOT NULL,
     jarmutipus VARCHAR(30) NOT NULL,
     uzemelteto VARCHAR(100),
-    buszsav_e BOOLEAN DEFAULT FALSE
+    buszsav_e BOOLEAN NOT NULL DEFAULT FALSE,
+    valid_from TIMESTAMP NOT NULL DEFAULT NOW(),
+    valid_to TIMESTAMP,
+    is_current BOOLEAN NOT NULL DEFAULT TRUE
 );
 
+-- SCD Type 1: overwrites stop metadata & KSH district metrics in place
 CREATE TABLE IF NOT EXISTS dwh.dim_megallo (
     megallo_id SERIAL PRIMARY KEY,
-    bkk_stop_id VARCHAR(50) UNIQUE,
+    bkk_stop_id VARCHAR(50) UNIQUE NOT NULL,
     megallo_nev VARCHAR(255) NOT NULL,
     lat DOUBLE PRECISION,
     lon DOUBLE PRECISION,
@@ -91,7 +96,8 @@ CREATE TABLE IF NOT EXISTS dwh.dim_megallo (
     nepsuruseg DOUBLE PRECISION,
     forgalmi_suly DOUBLE PRECISION,
     vegallomas_e BOOLEAN DEFAULT FALSE,
-    geom GEOMETRY(Point, 4326)
+    geom GEOMETRY(Point, 4326),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS dwh.dim_idojaras (
@@ -102,22 +108,46 @@ CREATE TABLE IF NOT EXISTS dwh.dim_idojaras (
     latotavolsag_kategoria VARCHAR(40) NOT NULL DEFAULT 'Jó (>=5 km)'
 );
 
--- 4. DWH Star Schema (Fact table)
+-- 4. DWH Star Schema (Fact table - Incremental)
 CREATE TABLE IF NOT EXISTS dwh.fact_jarat_teljesitmeny (
     fact_id SERIAL PRIMARY KEY,
-    trip_id VARCHAR(100),
+    trip_id VARCHAR(100) NOT NULL,
     datum_id INTEGER REFERENCES dwh.dim_idopont(datum_id),
     jarat_id INTEGER REFERENCES dwh.dim_jarat(jarat_id),
     megallo_id INTEGER REFERENCES dwh.dim_megallo(megallo_id),
     idojaras_id INTEGER REFERENCES dwh.dim_idojaras(idojaras_id),
-    tervezett_erkezes TIMESTAMP,
+    tervezett_erkezes TIMESTAMP NOT NULL,
     tenyleges_erkezes TIMESTAMP,
     keses_mp INTEGER,
     keses_kategoria VARCHAR(30),
-    kimaradt_jarat_flag BOOLEAN DEFAULT FALSE
+    kimaradt_jarat_flag BOOLEAN DEFAULT FALSE,
+    loaded_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
--- 5. Indexes (Staging & DWH Star Schema + PostGIS GIST spatial indexes)
+-- 5. ETL Metadata Tables (Incremental Watermark & Audit Log)
+CREATE TABLE IF NOT EXISTS dwh.etl_watermark (
+    job_name VARCHAR(100) PRIMARY KEY,
+    last_processed_id BIGINT NOT NULL DEFAULT 0,
+    last_run_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS dwh.etl_run_log (
+    run_id SERIAL PRIMARY KEY,
+    job_name VARCHAR(100) NOT NULL,
+    started_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    finished_at TIMESTAMP,
+    mode VARCHAR(20) NOT NULL,
+    staging_rows_read INTEGER DEFAULT 0,
+    staging_rows_filtered INTEGER DEFAULT 0,
+    facts_upserted INTEGER DEFAULT 0,
+    dim_jarat_scd2_inserted INTEGER DEFAULT 0,
+    dim_jarat_scd2_versioned INTEGER DEFAULT 0,
+    dim_megallo_scd1_inserted INTEGER DEFAULT 0,
+    dim_megallo_scd1_updated INTEGER DEFAULT 0,
+    dq_passed BOOLEAN DEFAULT FALSE
+);
+
+-- 6. Indexes (Staging & DWH Star Schema + SCD Unique Keys + PostGIS GIST)
 CREATE INDEX IF NOT EXISTS idx_raw_futar_dedup
     ON staging.raw_futar (trip_id, stop_id, scheduled_arrival, collected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_raw_futar_collected_at
@@ -141,14 +171,20 @@ CREATE INDEX IF NOT EXISTS idx_fact_keses_kategoria
     ON dwh.fact_jarat_teljesitmeny (keses_kategoria);
 CREATE INDEX IF NOT EXISTS idx_fact_tervezett_erkezes
     ON dwh.fact_jarat_teljesitmeny (tervezett_erkezes);
-CREATE INDEX IF NOT EXISTS idx_fact_trip_stop_sched
+CREATE UNIQUE INDEX IF NOT EXISTS uq_fact_trip_stop_sched
     ON dwh.fact_jarat_teljesitmeny (trip_id, megallo_id, tervezett_erkezes);
 
-CREATE INDEX IF NOT EXISTS idx_dim_idopont_datum_ora
+CREATE UNIQUE INDEX IF NOT EXISTS uq_dim_idopont_datum_ora
     ON dwh.dim_idopont (datum, ora);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_dim_jarat_current
+    ON dwh.dim_jarat (bkk_route_id) WHERE is_current = TRUE;
+CREATE INDEX IF NOT EXISTS idx_dim_jarat_bkk_route_id
+    ON dwh.dim_jarat (bkk_route_id);
 CREATE INDEX IF NOT EXISTS idx_dim_jarat_jarmutipus
     ON dwh.dim_jarat (jarmutipus);
 CREATE INDEX IF NOT EXISTS idx_dim_megallo_kerulet
     ON dwh.dim_megallo (kerulet);
 CREATE INDEX IF NOT EXISTS idx_dim_megallo_geom
     ON dwh.dim_megallo USING GIST (geom);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_dim_idojaras_bands
+    ON dwh.dim_idojaras (homerseklet_sav, csapadek_kategoria, szel_erosseg, latotavolsag_kategoria);

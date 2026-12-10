@@ -147,7 +147,60 @@ CREATE TABLE IF NOT EXISTS dwh.etl_run_log (
     dq_passed BOOLEAN DEFAULT FALSE
 );
 
--- 6. Indexes (Staging & DWH Star Schema + SCD Unique Keys + PostGIS GIST)
+-- 6. ML Prediction, Anomaly Detection & Weather-Forecast Tables
+CREATE TABLE IF NOT EXISTS dwh.fact_predikcio (
+    pred_id SERIAL PRIMARY KEY,
+    fact_id INTEGER REFERENCES dwh.fact_jarat_teljesitmeny(fact_id),
+    datum_id INTEGER REFERENCES dwh.dim_idopont(datum_id),
+    jarat_id INTEGER REFERENCES dwh.dim_jarat(jarat_id),
+    megallo_id INTEGER REFERENCES dwh.dim_megallo(megallo_id),
+    idojaras_id INTEGER REFERENCES dwh.dim_idojaras(idojaras_id),
+    valos_keses_mp INTEGER,
+    prediktalt_keses_mp DOUBLE PRECISION,
+    hiba_mp DOUBLE PRECISION,
+    abs_hiba_mp DOUBLE PRECISION,
+    z_score DOUBLE PRECISION,
+    anomalia_flag BOOLEAN,
+    modell_nev VARCHAR(50)
+);
+
+CREATE TABLE IF NOT EXISTS dwh.ml_modell_metrikak (
+    modell_nev VARCHAR(50) PRIMARY KEY,
+    mae_mp DOUBLE PRECISION,
+    rmse_mp DOUBLE PRECISION,
+    r2_score DOUBLE PRECISION,
+    cv_folds INTEGER DEFAULT 5,
+    tanito_sorok INTEGER,
+    teszt_sorok INTEGER,
+    futas_idopont TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS dwh.fact_elorejelzes (
+    elorejelzes_id SERIAL PRIMARY KEY,
+    elorejelzes_idopont TIMESTAMP NOT NULL,
+    datum DATE NOT NULL,
+    ora INTEGER NOT NULL,
+    munkanap_e BOOLEAN NOT NULL,
+    csucsido_kategoria VARCHAR(30) NOT NULL,
+    jarat_id INTEGER REFERENCES dwh.dim_jarat(jarat_id),
+    kerulet VARCHAR(10) NOT NULL,
+    homerseklet_c DOUBLE PRECISION,
+    csapadek_mm DOUBLE PRECISION,
+    szel_kmh DOUBLE PRECISION,
+    latotavolsag_m DOUBLE PRECISION,
+    homerseklet_sav VARCHAR(30),
+    csapadek_kategoria VARCHAR(40),
+    szel_erosseg VARCHAR(30),
+    latotavolsag_kategoria VARCHAR(40),
+    varhato_keses_mp DOUBLE PRECISION NOT NULL,
+    varhato_keses_kategoria VARCHAR(30) NOT NULL,
+    ajanlott_tartalekido_mp INTEGER NOT NULL,
+    kockazati_szint VARCHAR(20) NOT NULL,
+    modell_nev VARCHAR(50) NOT NULL,
+    futas_idopont TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+-- 7. Indexes (Staging, DWH Star Schema, SCD Unique Keys, PostGIS GIST & ML Tables)
 CREATE INDEX IF NOT EXISTS idx_raw_futar_dedup
     ON staging.raw_futar (trip_id, stop_id, scheduled_arrival, collected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_raw_futar_collected_at
@@ -188,3 +241,15 @@ CREATE INDEX IF NOT EXISTS idx_dim_megallo_geom
     ON dwh.dim_megallo USING GIST (geom);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_dim_idojaras_bands
     ON dwh.dim_idojaras (homerseklet_sav, csapadek_kategoria, szel_erosseg, latotavolsag_kategoria);
+
+CREATE INDEX IF NOT EXISTS idx_pred_fact_id ON dwh.fact_predikcio (fact_id);
+CREATE INDEX IF NOT EXISTS idx_pred_datum_id ON dwh.fact_predikcio (datum_id);
+CREATE INDEX IF NOT EXISTS idx_pred_jarat_id ON dwh.fact_predikcio (jarat_id);
+CREATE INDEX IF NOT EXISTS idx_pred_megallo_id ON dwh.fact_predikcio (megallo_id);
+CREATE INDEX IF NOT EXISTS idx_pred_idojaras_id ON dwh.fact_predikcio (idojaras_id);
+CREATE INDEX IF NOT EXISTS idx_pred_anomalia ON dwh.fact_predikcio (anomalia_flag);
+
+CREATE INDEX IF NOT EXISTS idx_elorejelzes_idopont ON dwh.fact_elorejelzes (elorejelzes_idopont);
+CREATE INDEX IF NOT EXISTS idx_elorejelzes_jarat_id ON dwh.fact_elorejelzes (jarat_id);
+CREATE INDEX IF NOT EXISTS idx_elorejelzes_kerulet ON dwh.fact_elorejelzes (kerulet);
+CREATE INDEX IF NOT EXISTS idx_elorejelzes_kockazat ON dwh.fact_elorejelzes (kockazati_szint);

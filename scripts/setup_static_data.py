@@ -1,5 +1,8 @@
 import os
+import shutil
 import zipfile
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import requests
 import pandas as pd
 
@@ -7,7 +10,11 @@ import pandas as pd
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RAW_DIR = os.path.join(BASE_DIR, "raw_data")
 GTFS_DIR = os.path.join(RAW_DIR, "gtfs")
+ARCHIVE_DIR = os.path.join(RAW_DIR, "archive")
 os.makedirs(GTFS_DIR, exist_ok=True)
+os.makedirs(ARCHIVE_DIR, exist_ok=True)
+
+timestamp_str = datetime.now(tz=ZoneInfo("Europe/Budapest")).strftime("%Y%m%d_%H%M%S")
 
 # 1. Download and extract BKK Static GTFS
 GTFS_URL = "https://go.bkk.hu/api/static/v1/public-gtfs/budapest_gtfs.zip"
@@ -19,6 +26,10 @@ resp.raise_for_status()
 with open(ZIP_PATH, "wb") as f:
     for chunk in resp.iter_content(chunk_size=8192):
         f.write(chunk)
+
+gtfs_archive_path = os.path.join(ARCHIVE_DIR, f"budapest_gtfs_{timestamp_str}.zip")
+shutil.copy2(ZIP_PATH, gtfs_archive_path)
+print(f"Archived GTFS snapshot: {gtfs_archive_path}")
 
 print("Extracting core GTFS files...")
 needed_files = ["routes.txt", "stops.txt", "trips.txt", "stop_times.txt"]
@@ -61,5 +72,7 @@ df = pd.DataFrame(
 )
 csv_path = os.path.join(RAW_DIR, "budapest_keruletek.csv")
 df.to_csv(csv_path, index=False, encoding="utf-8")
-print(f"Saved district dataset: {csv_path}")
+csv_archive_path = os.path.join(ARCHIVE_DIR, f"budapest_keruletek_{timestamp_str}.csv")
+shutil.copy2(csv_path, csv_archive_path)
+print(f"Saved district dataset: {csv_path} (archived: {csv_archive_path})")
 print("Done!")

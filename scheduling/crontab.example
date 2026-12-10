@@ -1,0 +1,19 @@
+# BKK-Meteo-Analytics (Okosmenetrend) - Cron Schedule Example
+# Replace /path/to/BKK-Meteo-Analytics and PYTHON path (or run ./scheduling/install_cron.sh --apply)
+
+SHELL=/bin/bash
+TZ=Europe/Budapest
+PROJECT_DIR=/path/to/BKK-Meteo-Analytics
+PYTHON=/path/to/BKK-Meteo-Analytics/.venv/bin/python
+
+# 1. Job_Extract_Futar (every 10 minutes): real-time BKK FUTÁR positions & delays
+*/10 * * * * cd "$PROJECT_DIR" && "$PYTHON" scripts/collect_data.py --mode futar >> "$PROJECT_DIR/logs/futar.log" 2>&1
+
+# 2. Job_Extract_Weather + Incremental ETL & DQ Tests (hourly at :05)
+5 * * * * cd "$PROJECT_DIR" && "$PYTHON" scripts/collect_data.py --mode weather --past-hours 1 >> "$PROJECT_DIR/logs/weather.log" 2>&1 && "$PYTHON" scripts/run_etl_and_tests.py --skip-static >> "$PROJECT_DIR/logs/etl.log" 2>&1
+
+# 3. Predictive Delay Model & Anomaly Detection (daily at 02:30)
+30 2 * * * cd "$PROJECT_DIR" && "$PYTHON" scripts/predict_delays.py >> "$PROJECT_DIR/logs/predict.log" 2>&1
+
+# 4. Job_Load_GTFS_Static + Full SCD Dimension Sync (weekly on Sunday at 03:00)
+0 3 * * 0 cd "$PROJECT_DIR" && "$PYTHON" scripts/setup_static_data.py >> "$PROJECT_DIR/logs/gtfs_static.log" 2>&1 && "$PYTHON" scripts/run_etl_and_tests.py >> "$PROJECT_DIR/logs/etl.log" 2>&1

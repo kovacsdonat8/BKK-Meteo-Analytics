@@ -53,6 +53,13 @@ def main():
                     teszt_sorok INTEGER,
                     futas_idopont TIMESTAMP DEFAULT NOW()
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_pred_fact_id ON dwh.fact_predikcio (fact_id);
+                CREATE INDEX IF NOT EXISTS idx_pred_datum_id ON dwh.fact_predikcio (datum_id);
+                CREATE INDEX IF NOT EXISTS idx_pred_jarat_id ON dwh.fact_predikcio (jarat_id);
+                CREATE INDEX IF NOT EXISTS idx_pred_megallo_id ON dwh.fact_predikcio (megallo_id);
+                CREATE INDEX IF NOT EXISTS idx_pred_idojaras_id ON dwh.fact_predikcio (idojaras_id);
+                CREATE INDEX IF NOT EXISTS idx_pred_anomalia ON dwh.fact_predikcio (anomalia_flag);
             """)
 
             # 2. Load joined dataset from DWH Star Schema
@@ -70,11 +77,13 @@ def main():
                     t.csucsido_kategoria,
                     j.jarmutipus,
                     j.viszonylat_jelzes,
+                    COALESCE(j.buszsav_e, FALSE) AS buszsav_e,
                     m.kerulet,
                     m.forgalmi_suly,
                     w.homerseklet_sav,
                     w.csapadek_kategoria,
-                    w.szel_erosseg
+                    w.szel_erosseg,
+                    w.latotavolsag_kategoria
                 FROM dwh.fact_jarat_teljesitmeny f
                 JOIN dwh.dim_idopont t ON f.datum_id = t.datum_id
                 JOIN dwh.dim_jarat j ON f.jarat_id = j.jarat_id
@@ -94,7 +103,8 @@ def main():
 
             # 3. Prepare features and train/test split
             df["munkanap_int"] = df["munkanap_e"].astype(int)
-            num_features = ["ora", "munkanap_int", "forgalmi_suly"]
+            df["buszsav_int"] = df["buszsav_e"].astype(int)
+            num_features = ["ora", "munkanap_int", "buszsav_int", "forgalmi_suly"]
             cat_features = [
                 "csucsido_kategoria",
                 "jarmutipus",
@@ -103,6 +113,7 @@ def main():
                 "homerseklet_sav",
                 "csapadek_kategoria",
                 "szel_erosseg",
+                "latotavolsag_kategoria",
             ]
 
             X = df[num_features + cat_features]

@@ -73,12 +73,36 @@ def get_precip_band(p, temp_c=None, snow_cm=0.0, rain_mm=0.0, weather_code=0):
         return "Havas eső"
     return "Száraz"
 
+# Curated set of Budapest BKK bus/trolleybus routes running predominantly on dedicated bus lanes
+# (Rákóczi út–Thököly út, Baross utca, Váci út, Budaörsi út, Üllői út, Kiskörút, Bajcsy-Zsilinszky út, etc.)
+BUS_LANE_ROUTES = {
+    "5", "7", "7E", "8E", "9", "15", "20E", "30", "30A", "32", "34",
+    "40", "40B", "40E", "72", "73", "76", "78", "80", "88", "88A",
+    "95", "100E", "105", "106", "107", "108E", "110", "112", "133E",
+    "139", "140", "140A", "150", "154", "178", "188", "188E", "200E",
+    "210", "210B", "212", "212A", "212B", "230", "240", "272",
+}
+
+def has_bus_lane(vehicle_type, viszonylat_jelzes):
+    if str(vehicle_type).upper() not in {"BUS", "TROLLEYBUS"}:
+        return False
+    return str(viszonylat_jelzes).strip().upper() in BUS_LANE_ROUTES
+
 def get_wind_band(w):
     if w is None or w < 15:
         return "Gyenge (<15 km/h)"
     elif w <= 30:
         return "Mérsékelt (15–30 km/h)"
     return "Erős (>30 km/h)"
+
+def get_visibility_band(vis_m):
+    if vis_m is None or pd.isna(vis_m):
+        return "Ismeretlen"
+    if vis_m < 1000:
+        return "Ködös / Nagyon rossz (<1 km)"
+    elif vis_m < 5000:
+        return "Korlátozott (1–5 km)"
+    return "Jó (>=5 km)"
 
 def get_delay_category(sec):
     if sec is None:
@@ -91,14 +115,81 @@ def get_delay_category(sec):
 
 def nearest_district(lat, lon, districts_list):
     best_dist = float("inf")
-    best_kerulet, best_suly = "V", 1.0
+    best_kerulet, best_suly, best_nepsuruseg = "V", 1.0, 8500.0
     cos_lat = math.cos(math.radians(47.5))
-    for kerulet, c_lat, c_lon, suly in districts_list:
+    for kerulet, c_lat, c_lon, suly, nepsuruseg in districts_list:
         d = ((lat - c_lat) ** 2) + (((lon - c_lon) * cos_lat) ** 2)
         if d < best_dist:
             best_dist = d
-            best_kerulet, best_suly = kerulet, suly
-    return best_kerulet, best_suly
+            best_kerulet, best_suly, best_nepsuruseg = kerulet, suly, nepsuruseg
+    return best_kerulet, best_suly, best_nepsuruseg
+
+def ensure_schema_and_indexes(cur):
+    """Idempotently ensure PostGIS, all schema columns, and indexes exist on existing DBs."""
+    cur.execute("""
+        CREATE EXTENSION IF NOT EXISTS postgis;
+
+        ALTER TABLE staging.raw_weather
+            ADD COLUMN IF NOT EXISTS rain_mm DOUBLE PRECISION DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS snowfall_cm DOUBLE PRECISION DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS weather_code INTEGER DEFAULT 0;
+
+        ALTER TABLE staging.gtfs_stops
+            ADD COLUMN IF NOT EXISTS geom GEOMETRY(Point, 4326);
+
+        ALTER TABLE staging.ksh_keruletek
+            ADD COLUMN IF NOT EXISTS geom GEOMETRY(Point, 4326);
+
+        ALTER TABLE dwh.dim_jarat
+            ADD COLUMN IF NOT EXISTS buszsav_e BOOLEAN DEFAULT FALSE;
+
+        ALTER TABLE dwh.dim_megallo
+            ADD COLUMN IF NOT EXISTS nepsuruseg DOUBLE PRECISION,
+            ADD COLUMN IF NOT EXISTS geom GEOMETRY(Point, 4326);
+
+        ALTER TABLE dwh.dim_idojaras
+            ADD COLUMN IF NOT EXISTS latotavolsag_kategoria VARCHAR(40) NOT NULL DEFAULT 'Jó (>=5 km)';
+
+        ALTER TABLE dwh.fact_jarat_teljesitmeny
+            ADD COLUMN IF NOT EXISTS trip_id VARCHAR(100),
+            ADD COLUMN IF NOT EXISTS keses_kategoria VARCHAR(30);
+
+        CREATE INDEX IF NOT EXISTS idx_raw_futar_dedup
+            ON staging.raw_futar (trip_id, stop_id, scheduled_arrival, collected_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_raw_futar_collected_at
+            ON staging.raw_futar (collected_at);
+        CREATE INDEX IF NOT EXISTS idx_raw_weather_dedup
+            ON staging.raw_weather (weather_hour, district, collected_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_gtfs_stops_geom
+            ON staging.gtfs_stops USING GIST (geom);
+        CREATE INDEX IF NOT EXISTS idx_ksh_keruletek_geom
+            ON staging.ksh_keruletek USING GIST (geom);
+
+        CREATE INDEX IF NOT EXISTS idx_fact_datum_id
+            ON dwh.fact_jarat_teljesitmeny (datum_id);
+        CREATE INDEX IF NOT EXISTS idx_fact_jarat_id
+            ON dwh.fact_jarat_teljesitmeny (jarat_id);
+        CREATE INDEX IF NOT EXISTS idx_fact_megallo_id
+            ON dwh.fact_jarat_teljesitmeny (megallo_id);
+        CREATE INDEX IF NOT EXISTS idx_fact_idojaras_id
+            ON dwh.fact_jarat_teljesitmeny (idojaras_id);
+        CREATE INDEX IF NOT EXISTS idx_fact_keses_kategoria
+            ON dwh.fact_jarat_teljesitmeny (keses_kategoria);
+        CREATE INDEX IF NOT EXISTS idx_fact_tervezett_erkezes
+            ON dwh.fact_jarat_teljesitmeny (tervezett_erkezes);
+        CREATE INDEX IF NOT EXISTS idx_fact_trip_stop_sched
+            ON dwh.fact_jarat_teljesitmeny (trip_id, megallo_id, tervezett_erkezes);
+
+        CREATE INDEX IF NOT EXISTS idx_dim_idopont_datum_ora
+            ON dwh.dim_idopont (datum, ora);
+        CREATE INDEX IF NOT EXISTS idx_dim_jarat_jarmutipus
+            ON dwh.dim_jarat (jarmutipus);
+        CREATE INDEX IF NOT EXISTS idx_dim_megallo_kerulet
+            ON dwh.dim_megallo (kerulet);
+        CREATE INDEX IF NOT EXISTS idx_dim_megallo_geom
+            ON dwh.dim_megallo USING GIST (geom);
+    """)
+
 
 def main():
     conn = psycopg2.connect(**DB_CONFIG)
@@ -106,11 +197,7 @@ def main():
 
     try:
         with conn.cursor() as cur:
-            # Ensure keses_kategoria column exists on fact table (matches spec)
-            cur.execute("""
-                ALTER TABLE dwh.fact_jarat_teljesitmeny
-                ADD COLUMN IF NOT EXISTS keses_kategoria VARCHAR(30);
-            """)
+            ensure_schema_and_indexes(cur)
 
             # ---------------------------------------------------------
             # 1. LOAD STATIC GTFS & KSH FILES INTO STAGING (UTF-8)
@@ -162,7 +249,34 @@ def main():
                 "INSERT INTO staging.ksh_keruletek (kerulet, nepsuruseg, forgalmi_suly, center_lat, center_lon) VALUES %s ON CONFLICT (kerulet) DO NOTHING",
                 dist_rows,
             )
-            print(f"   Loaded {len(route_rows)} routes, {len(stop_rows)} stops, {len(dist_rows)} districts.")
+
+            # Populate PostGIS point geometries and compute nearest district per stop via PostGIS
+            cur.execute("""
+                UPDATE staging.gtfs_stops
+                SET geom = ST_SetSRID(ST_MakePoint(stop_lon, stop_lat), 4326)
+                WHERE stop_lat IS NOT NULL AND stop_lon IS NOT NULL;
+
+                UPDATE staging.ksh_keruletek
+                SET geom = ST_SetSRID(ST_MakePoint(center_lon, center_lat), 4326)
+                WHERE center_lat IS NOT NULL AND center_lon IS NOT NULL;
+            """)
+            cur.execute("""
+                SELECT s.stop_id, nearest.kerulet, nearest.forgalmi_suly, nearest.nepsuruseg
+                FROM staging.gtfs_stops s
+                CROSS JOIN LATERAL (
+                    SELECT k.kerulet, k.forgalmi_suly, k.nepsuruseg
+                    FROM staging.ksh_keruletek k
+                    WHERE k.geom IS NOT NULL
+                    ORDER BY ST_Distance(s.geom::geography, k.geom::geography)
+                    LIMIT 1
+                ) AS nearest
+                WHERE s.geom IS NOT NULL;
+            """)
+            stop_district_map = {
+                stop_id: (kerulet, suly, nepsuruseg)
+                for stop_id, kerulet, suly, nepsuruseg in cur.fetchall()
+            }
+            print(f"   Loaded {len(route_rows)} routes, {len(stop_rows)} stops ({len(stop_district_map)} matched via PostGIS), {len(dist_rows)} districts.")
 
             # ---------------------------------------------------------
             # 2. EXTRACT & CLEAN RAW FUTAR + WEATHER FROM STAGING
@@ -184,18 +298,23 @@ def main():
             # Filter out invalid Budapest GPS & extreme technical delays (>120 min = 7200 sec)
             ALLOWED_TYPES = {"BUS", "TRAM", "TROLLEYBUS", "SUBURBAN_RAILWAY", "FERRY"}
             df_futar = df_futar[
+                df_futar["trip_id"].notna() &
                 df_futar["vehicle_type"].isin(ALLOWED_TYPES) &
                 df_futar["lat"].between(47.25, 47.70) &
                 df_futar["lon"].between(18.85, 19.40) &
                 df_futar["scheduled_arrival"].notna() &
-                (df_futar["delay_sec"].isna() | df_futar["delay_sec"].between(-600, 3600))
+                (df_futar["delay_sec"].isna() | df_futar["delay_sec"].between(-600, 7200))
             ].copy()
-            filtered_out = initial_count - len(df_futar)
-            print(f"   Deduplicated rows: {initial_count} | Filtered invalid GPS/outliers: {filtered_out} | Clean rows: {len(df_futar)}")
 
-            # Strip BKK_ prefix
+            # Strip BKK_ prefix and ensure post-normalization deduplication
             df_futar["clean_route_id"] = df_futar["route_id"].apply(strip_bkk)
             df_futar["clean_stop_id"] = df_futar["stop_id"].apply(strip_bkk)
+            df_futar = df_futar.drop_duplicates(
+                subset=["trip_id", "clean_stop_id", "scheduled_arrival"], keep="first"
+            ).copy()
+
+            filtered_out = initial_count - len(df_futar)
+            print(f"   Deduplicated rows: {initial_count} | Filtered invalid GPS/outliers: {filtered_out} | Clean rows: {len(df_futar)}")
 
             # Deduplicate hourly weather per district
             cur.execute("""
@@ -238,7 +357,7 @@ def main():
             dim_idojaras_cache = {}
             fact_rows = []
             districts_list = [
-                (r.kerulet, float(r.center_lat), float(r.center_lon), float(r.forgalmi_suly))
+                (r.kerulet, float(r.center_lat), float(r.center_lon), float(r.forgalmi_suly), float(r.nepsuruseg))
                 for r in df_dist.itertuples(index=False)
             ]
             latest_weather_by_district = {}
@@ -286,12 +405,13 @@ def main():
                     r_meta = routes_lookup.get(r_id, {})
                     viszonylat = r_meta.get("short_name") or r_id
                     uzemelteto = r_meta.get("agency") or "BKK"
+                    buszsav = has_bus_lane(row.vehicle_type, viszonylat)
                     cur.execute(
                         """
-                        INSERT INTO dwh.dim_jarat (bkk_route_id, viszonylat_jelzes, jarmutipus, uzemelteto)
-                        VALUES (%s, %s, %s, %s) RETURNING jarat_id;
+                        INSERT INTO dwh.dim_jarat (bkk_route_id, viszonylat_jelzes, jarmutipus, uzemelteto, buszsav_e)
+                        VALUES (%s, %s, %s, %s, %s) RETURNING jarat_id;
                         """,
-                        (r_id, viszonylat, map_vehicle_type(row.vehicle_type), uzemelteto),
+                        (r_id, viszonylat, map_vehicle_type(row.vehicle_type), uzemelteto, buszsav),
                     )
                     dim_jarat_cache[r_id] = cur.fetchone()[0]
                 jarat_id = dim_jarat_cache[r_id]
@@ -303,13 +423,20 @@ def main():
                     s_lat = s_meta.get("lat") or float(row.lat)
                     s_lon = s_meta.get("lon") or float(row.lon)
                     s_name = s_meta.get("name") or f"Megálló {s_id}"
-                    kerulet, suly = nearest_district(s_lat, s_lon, districts_list)
+                    if s_id in stop_district_map:
+                        kerulet, suly, nepsuruseg = stop_district_map[s_id]
+                    else:
+                        kerulet, suly, nepsuruseg = nearest_district(s_lat, s_lon, districts_list)
                     cur.execute(
                         """
-                        INSERT INTO dwh.dim_megallo (bkk_stop_id, megallo_nev, lat, lon, kerulet, forgalmi_suly, vegallomas_e)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING megallo_id;
+                        INSERT INTO dwh.dim_megallo (
+                            bkk_stop_id, megallo_nev, lat, lon, kerulet,
+                            nepsuruseg, forgalmi_suly, vegallomas_e, geom
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, ST_SetSRID(ST_MakePoint(%s, %s), 4326))
+                        RETURNING megallo_id;
                         """,
-                        (s_id, s_name, s_lat, s_lon, kerulet, suly, False),
+                        (s_id, s_name, s_lat, s_lon, kerulet, nepsuruseg, suly, False, s_lon, s_lat),
                     )
                     dim_megallo_cache[s_id] = (cur.fetchone()[0], kerulet)
                 megallo_id, kerulet = dim_megallo_cache[s_id]
@@ -320,17 +447,20 @@ def main():
                     kerulet, (5.0, 0.0, 0.0, 0.0, 0, 10.0, 10000.0)
                 )
 
-                temp_c, prec_mm, rain_mm, snow_cm, wcode, wind_kmh, _ = w_vals
+                temp_c, prec_mm, rain_mm, snow_cm, wcode, wind_kmh, vis_m = w_vals
                 w_key = (
                     get_temp_band(temp_c),
                     get_precip_band(prec_mm, temp_c, snow_cm, rain_mm, wcode),
                     get_wind_band(wind_kmh),
+                    get_visibility_band(vis_m),
                 )
                 if w_key not in dim_idojaras_cache:
                     cur.execute(
                         """
-                        INSERT INTO dwh.dim_idojaras (homerseklet_sav, csapadek_kategoria, szel_erosseg)
-                        VALUES (%s, %s, %s) RETURNING idojaras_id;
+                        INSERT INTO dwh.dim_idojaras (
+                            homerseklet_sav, csapadek_kategoria, szel_erosseg, latotavolsag_kategoria
+                        )
+                        VALUES (%s, %s, %s, %s) RETURNING idojaras_id;
                         """,
                         w_key,
                     )
@@ -339,6 +469,7 @@ def main():
 
                 delay_val = int(row.delay_sec) if pd.notna(row.delay_sec) else None
                 fact_rows.append((
+                    row.trip_id,
                     datum_id,
                     jarat_id,
                     megallo_id,
@@ -354,7 +485,7 @@ def main():
                 cur,
                 """
                 INSERT INTO dwh.fact_jarat_teljesitmeny (
-                    datum_id, jarat_id, megallo_id, idojaras_id,
+                    trip_id, datum_id, jarat_id, megallo_id, idojaras_id,
                     tervezett_erkezes, tenyleges_erkezes, keses_mp,
                     kimaradt_jarat_flag, keses_kategoria
                 ) VALUES %s
@@ -369,15 +500,24 @@ def main():
             cur.execute("""
                 SELECT
                     COUNT(*) AS total_facts,
-                    COUNT(*) FILTER (WHERE datum_id IS NULL OR jarat_id IS NULL OR megallo_id IS NULL OR idojaras_id IS NULL) AS null_fks
+                    COUNT(*) FILTER (WHERE datum_id IS NULL OR jarat_id IS NULL OR megallo_id IS NULL OR idojaras_id IS NULL) AS null_fks,
+                    COUNT(*) FILTER (WHERE trip_id IS NULL OR tervezett_erkezes IS NULL OR keses_kategoria IS NULL) AS null_required,
+                    COUNT(*) FILTER (WHERE keses_mp IS NOT NULL AND (keses_mp < -600 OR keses_mp > 7200)) AS invalid_delays,
+                    COUNT(*) - COUNT(DISTINCT (trip_id, megallo_id, tervezett_erkezes)) AS duplicate_facts
                 FROM dwh.fact_jarat_teljesitmeny;
             """)
-            total_facts, null_fks = cur.fetchone()
+            total_facts, null_fks, null_required, invalid_delays, duplicate_facts = cur.fetchone()
             assert total_facts > 0, "TEST FAILED: Fact table is empty!"
             assert null_fks == 0, f"TEST FAILED: Found {null_fks} NULL foreign keys!"
+            assert null_required == 0, f"TEST FAILED: Found {null_required} NULL required fields!"
+            assert invalid_delays == 0, f"TEST FAILED: Found {invalid_delays} out-of-range delays!"
+            assert duplicate_facts == 0, f"TEST FAILED: Found {duplicate_facts} duplicate fact rows!"
 
             print(f"   [PASS] Fact rows loaded: {total_facts}")
             print(f"   [PASS] Referential integrity (NULL foreign keys): {null_fks}")
+            print(f"   [PASS] Required fields NULL check: {null_required}")
+            print(f"   [PASS] Delay range check (-600..7200 mp): {invalid_delays}")
+            print(f"   [PASS] Fact duplicate check: {duplicate_facts}")
             print(f"   [PASS] Dimensions -> dim_idopont: {len(dim_idopont_cache)}, dim_jarat: {len(dim_jarat_cache)}, dim_megallo: {len(dim_megallo_cache)}, dim_idojaras: {len(dim_idojaras_cache)}")
 
         conn.commit()

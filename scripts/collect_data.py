@@ -223,6 +223,12 @@ def main():
     conn = psycopg2.connect(**DB_CONFIG)
     try:
         with conn.cursor() as cur:
+            cur.execute("""
+                ALTER TABLE staging.raw_weather
+                ADD COLUMN IF NOT EXISTS rain_mm DOUBLE PRECISION DEFAULT 0,
+                ADD COLUMN IF NOT EXISTS snowfall_cm DOUBLE PRECISION DEFAULT 0,
+                ADD COLUMN IF NOT EXISTS weather_code INTEGER DEFAULT 0;
+            """)
             if futar_rows:
                 execute_values(
                     cur,

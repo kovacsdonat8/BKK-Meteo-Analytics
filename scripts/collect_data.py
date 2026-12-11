@@ -21,6 +21,7 @@ ENV_PATH = os.path.join(BASE_DIR, ".env")
 
 BP_TZ = ZoneInfo("Europe/Budapest")
 DEFAULT_BBOX = "47.25,47.70,18.85,19.40"  # min_lat,max_lat,min_lon,max_lon (Budapest + outer HÉV)
+MAX_BKK_API_RADIUS_M = 25000
 
 os.makedirs(RAW_FUTAR_DIR, exist_ok=True)
 os.makedirs(RAW_WEATHER_DIR, exist_ok=True)
@@ -73,13 +74,13 @@ def parse_bbox(bbox_str):
 
 
 def bbox_to_center_radius(min_lat, max_lat, min_lon, max_lon):
-    """Compute bounding-box center (lat, lon) and covering radius in meters."""
+    """Compute bounding-box center (lat, lon) and covering radius in meters (clamped to API limit)."""
     center_lat = (min_lat + max_lat) / 2.0
     center_lon = (min_lon + max_lon) / 2.0
     dlat_m = ((max_lat - min_lat) / 2.0) * 111320.0
     dlon_m = ((max_lon - min_lon) / 2.0) * 111320.0 * math.cos(math.radians(center_lat))
     radius_m = int(math.ceil(math.hypot(dlat_m, dlon_m)))
-    return round(center_lat, 5), round(center_lon, 5), max(1000, radius_m)
+    return round(center_lat, 5), round(center_lon, 5), min(MAX_BKK_API_RADIUS_M, max(1000, radius_m))
 
 
 def save_gzip_json(path, data):
